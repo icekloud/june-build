@@ -72,9 +72,12 @@ env:
 jobs:
   # PUB-379 (manager 11-23 "1 가"): unit tests and the APK build run on two runners at the same time (no needs), so
   # the test daemons and JVMs never share memory with R8 and signing. A test failure still never stops the APK build.
+  # PUB-801: job limits are enforced by GitHub's server, so they hold when a runner stops answering (step limits are
+  # enforced by the runner itself and did not fire in runs 46555082878, 46562192374). tests: normal 10-15 min plus up
+  # to robo_wait_min (default 30) of Robolectric 429 waiting -> 50. apk: normal 13-25 min; Build step limit 45.
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 50
     outputs:
       trc: ${{ steps.result.outputs.trc }}
     steps:
@@ -782,9 +785,10 @@ jobs:
 
   # PUB-379: the only job that gets the signing secrets and the only one that saves the dependency cache.
   # The public june-build adds its abi input here (job env and the Build step).
+  # PUB-801: 60 (was 150), see the tests job; the Build agent already cancels an apk job stuck 35 min in Build.
   apk:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 60
     outputs:
       rc: ${{ steps.result.outputs.rc }}
     steps:
