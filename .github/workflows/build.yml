@@ -789,6 +789,11 @@ jobs:
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # PUB-907: shell-level limit of the Gradle part of the Build step (see the step). The Build agent cancels an apk job
+    # still in Build 35 min after the job started (BUILD_STUCK_MIN); the step starts about 3 min into the job and the
+    # diagnostics take under 1 min, so 27 ends the step first. A normal Build step takes 10-22 min.
+    env:
+      JUNE_BUILD_STEP_LIMIT_MIN: "27"
     outputs:
       rc: ${{ steps.result.outputs.rc }}
     steps:
@@ -969,6 +974,101 @@ jobs:
             tail -n 0 -F --pid=$$ "$RUNNER_TEMP/mem.log" 2>/dev/null &
             TAIL_PID=$!
           fi
+          # PUB-907 (begin): the step's timeout-minutes is enforced by the runner and did not fire in runs 46652796137,
+          # 46783156782 and 47030370290 (35+ min in this step, no job log). A watchdog here ends the Gradle part after
+          # JUNE_BUILD_STEP_LIMIT_MIN: first diagnostics (thread dumps of the build's JVMs, memory, pressure, disk, top
+          # processes, sockets, dmesg OOM lines, daemon log tails) go encrypted to out/diag.tgz.age, then the build's
+          # processes are stopped, so this step ends by itself with exit 124 and the always() steps below still run.
+          # The encrypted build.log gets "shell-timeout: 1 ..." (read by the Build agent); the public log gets one
+          # numbers-only "diag:" line. A runner that stops answering never gets here: then no diagnostics exist.
+          # JUNE_BUILD_STEP_LIMIT_S and JUNE_BUILD_JAVA_PAT are test hooks (not set by the workflow).
+          STEP_LIMIT_S=${JUNE_BUILD_STEP_LIMIT_S:-$(( ${JUNE_BUILD_STEP_LIMIT_MIN:-27} * 60 ))}
+          TIMED_OUT="$RUNNER_TEMP/build.timed-out"
+          STEP_PID=$$
+          rm -f "$TIMED_OUT"
+          num() { local v="${1//[^0-9.]/}"; echo "${v:-0}"; }
+          june_jvms() {  # the build's JVMs: Gradle client, daemon and workers, the Kotlin daemon
+            local p
+            for p in $(pgrep -u "$(id -u)" -x java 2>/dev/null); do
+              tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null \
+                | grep -qE "${JUNE_BUILD_JAVA_PAT:-org[.]gradle[.]|KotlinCompileDaemon}" && echo "$p"
+            done
+          }
+          june_diag() {
+            local d="$RUNNER_TEMP/diag" js p f n=0 ok=0 jvms dumps=()
+            rm -rf "$d"; mkdir -p "$d"
+            jvms=$(june_jvms)
+            js="${JAVA_HOME:+$JAVA_HOME/bin/}jstack"; [ -x "$js" ] || js=jstack
+            for p in $jvms; do
+              n=$(( n + 1 ))
+              timeout -k 5 25 "$js" -l "$p" > "$d/jstack-$p.txt" 2>&1 &
+              dumps+=("$!")
+            done
+            {
+              echo "== time"; date -u +%FT%TZ; echo "step_s $(( $(date +%s) - START ))  limit_s $STEP_LIMIT_S"
+              echo "== uptime"; uptime
+              echo "== free -m"; free -m
+              echo "== vmstat 1 5"; timeout 10 vmstat 1 5
+              echo "== pressure"; for f in /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io; do echo "$f"; cat "$f"; done
+              echo "== df -m"; df -m / "$RUNNER_TEMP"
+              echo "== ps by rss"; ps -eo pid,ppid,user,rss,vsz,pcpu,stat,etimes,wchan:24,comm --sort=-rss | head -30
+              echo "== build jvms"; for p in $jvms; do ps -o pid=,etimes=,args= -p "$p"; done
+              echo "== step children"; ps -o pid=,stat=,etimes=,args= --ppid "$STEP_PID"
+              echo "== sockets"; timeout 10 ss -tanpo
+            } > "$d/summary.txt" 2>&1
+            { sudo -n dmesg -T 2>/dev/null || dmesg -T 2>/dev/null; } > "$d/dmesg-all.txt"
+            tail -n 300 "$d/dmesg-all.txt" > "$d/dmesg.txt"
+            grep -iE 'out of memory|oom|killed process|hung_task|blocked for more than' "$d/dmesg-all.txt" > "$d/dmesg-oom.txt"
+            rm -f "$d/dmesg-all.txt"
+            [ "${#dumps[@]}" -gt 0 ] && wait "${dumps[@]}"
+            for p in $jvms; do
+              if grep -q "Full thread dump" "$d/jstack-$p.txt" 2>/dev/null; then
+                ok=$(( ok + 1 ))
+              else
+                kill -3 "$p" 2>/dev/null && echo "jstack gave no dump; kill -3 sent (dump in the JVM's own output)" >> "$d/jstack-$p.txt"
+              fi
+            done
+            sleep 2
+            # the daemons' own logs (kill -3 dumps land there): files ending in .log that the JVMs hold open
+            for p in $jvms; do
+              for f in /proc/"$p"/fd/*; do
+                f=$(readlink "$f" 2>/dev/null) || continue
+                case "$f" in "$LOG") ;; *.log) echo "$f" ;; esac
+              done
+            done | sort -u | head -n 6 | while read -r f; do tail -n 3000 "$f" > "$d/log-$(basename "$f")" 2>/dev/null; done
+            tar czf "$RUNNER_TEMP/diag.tgz" -C "$RUNNER_TEMP" diag 2>/dev/null \
+              && age -r "$AGE_RECIPIENT" -o "$OUT/diag.tgz.age" "$RUNNER_TEMP/diag.tgz" >/dev/null 2>&1
+            echo "diag: jvms $n  dumps $ok  kept $([ -s "$OUT/diag.tgz.age" ] && echo 1 || echo 0)" \
+              " avail_mb $(num "$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)")" \
+              " swap_used_mb $(num "$(awk '/^SwapTotal:/ {t=$2} /^SwapFree:/ {f=$2} END {print int((t - f) / 1024)}' /proc/meminfo)")" \
+              " load1 $(num "$(cut -d' ' -f1 /proc/loadavg)")  oom_lines $(num "$(wc -l < "$d/dmesg-oom.txt")")" \
+              " disk_free_mb $(num "$(df -Pm / | awk 'NR == 2 {print $4}')")"
+            rm -rf "$d" "$RUNNER_TEMP/diag.tgz"
+          }
+          june_stop() {  # TERM, then KILL after 10 s: this step's children (not the watchdog or the memory tail) and the JVMs
+            local i pids
+            pids=$( { pgrep -P "$STEP_PID"; june_jvms; } 2>/dev/null | grep -vxE "$BASHPID|${TAIL_PID:-0}" | sort -u)
+            [ -n "$pids" ] || return 0
+            kill -TERM $pids 2>/dev/null
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              kill -0 $pids 2>/dev/null || return 0
+              sleep 1
+            done
+            kill -KILL $pids 2>/dev/null
+            return 0
+          }
+          (
+            trap 'kill "$S" 2>/dev/null; exit 0' TERM
+            sleep "$STEP_LIMIT_S" >/dev/null 2>&1 &
+            S=$!
+            wait "$S"
+            : > "$TIMED_OUT"
+            echo "build: step limit $(( STEP_LIMIT_S / 60 )) min reached, diagnostics"
+            june_diag
+            june_stop
+          ) &
+          WATCH_PID=$!
+          # PUB-907 (end)
           {
             echo "$JUNE_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/june.p12"
             python3 .github/june/write_firebase_xml.py
@@ -977,7 +1077,7 @@ jobs:
           RC=$?
           # PUB-333: Maven Central 429 -> wait 60-120 s, run the same Gradle command once more (public log: one fixed line)
           RETRY429=0
-          if [ "$RC" -ne 0 ] && grep -qF 'status code 429' "$LOG" 2>/dev/null; then
+          if [ "$RC" -ne 0 ] && [ ! -f "$TIMED_OUT" ] && grep -qF 'status code 429' "$LOG" 2>/dev/null; then
             RETRY429=1
             echo "429 감지, 1회 재시도"
             WAIT429=${JUNE_BUILD_429_WAIT:-$(( 60 + RANDOM % 61 ))}
@@ -988,6 +1088,21 @@ jobs:
             } >> "$LOG" 2>&1
             RC=$?
           fi
+          # PUB-907 (begin): the watchdog fired -> wait for its diagnostics, RC 124 (a build that still ended green stays green)
+          SHELL_TIMEOUT=0
+          if [ -f "$TIMED_OUT" ]; then
+            wait "$WATCH_PID" 2>/dev/null
+            if [ "$RC" -ne 0 ]; then
+              SHELL_TIMEOUT=1
+              RC=124
+              echo "shell-timeout: 1 (step limit ${STEP_LIMIT_S}s, Gradle stopped after the diagnostics in diag.tgz)" >> "$LOG"
+            fi
+          else
+            kill "$WATCH_PID" 2>/dev/null
+            wait "$WATCH_PID" 2>/dev/null
+          fi
+          rm -f "$TIMED_OUT"
+          # PUB-907 (end)
           rm -f "$RUNNER_TEMP/june.p12"
           age -r "$AGE_RECIPIENT" -o "$OUT/build.log.age" "$LOG"
           APK=app/build/outputs/apk/gplay/release/app-gplay-${JUNE_ABI}-release.apk
@@ -999,6 +1114,9 @@ jobs:
           echo "result: $([ "$RC" -eq 0 ] && echo success || echo failure)  minutes: $(( ($(date +%s) - START) / 60 ))"
           echo "retry429: $RETRY429"
           echo "RC=$RC" >> "$GITHUB_ENV"
+          # PUB-907 (begin)
+          if [ "$SHELL_TIMEOUT" = 1 ]; then echo "shell_timeout: 1"; exit 124; fi
+          # PUB-907 (end)
 
       # PUB-69: after a timeout the Build step never encrypted its log; keep the partial log (encrypted) and drop the keystore.
       - name: Keep partial build log
