@@ -79,6 +79,10 @@ jobs:
   # to robo_wait_min (default 30) of Robolectric 429 waiting -> 50. apk: normal 13-25 min; Build step limit 45.
   tests:
     runs-on: ubuntu-24.04
+    # PUB-964: statuses write only for the off-runner memory status (memwatch.sh)
+    permissions:
+      contents: read
+      statuses: write
     timeout-minutes: 50
     outputs:
       trc: ${{ steps.result.outputs.trc }}
@@ -149,11 +153,17 @@ jobs:
           echo "mem: total_mb $(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)  available_mb $(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)  cpus $(nproc)"
 
       # Lines are numbers only (see memwatch.sh), headed by the job name (PUB-379); they also stream live in the Build step.
+      # PUB-964: each line also goes off the runner as a commit status of this workflow commit (context
+      # memlog/<run id>/<job>, numbers only, failures ignored), so the last numbers survive a runner that stops answering.
       - name: Start memory log
         if: env.JUNE_BUILD_MEMLOG != '0'
+        env:
+          MEMWATCH_TOKEN: ${{ github.token }}
         run: |
           if [ -f june-build-ops/.github/workflows/memwatch.sh ]; then
             cp june-build-ops/.github/workflows/memwatch.sh "$RUNNER_TEMP/memwatch.sh"
+            export MEMWATCH_STATUS_URL="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"
+            export MEMWATCH_STATUS_CONTEXT="memlog/$GITHUB_RUN_ID/$GITHUB_JOB"
             nohup bash "$RUNNER_TEMP/memwatch.sh" 30 "$GITHUB_JOB" > "$RUNNER_TEMP/mem.log" 2>/dev/null < /dev/null &
             echo "$!" > "$RUNNER_TEMP/memwatch.pid"
             echo "memlog: on, every 30 s"
@@ -777,6 +787,13 @@ jobs:
         if: always() && env.JUNE_BUILD_MEMLOG != '0'
         run: |
           tail -n 40 "$RUNNER_TEMP/mem.log" 2>/dev/null | grep -E '^mem ([a-z][a-z0-9]* )?[0-9:]+( [a-z0-9_]+=[0-9.]+)+$' || echo "memlog: empty"
+          # PUB-964: stop the watcher so it sends its last line as a success status (at most about 20 s)
+          if [ -f "$RUNNER_TEMP/memwatch.pid" ]; then
+            MW=$(cat "$RUNNER_TEMP/memwatch.pid")
+            kill "$MW" 2>/dev/null
+            for _ in $(seq 1 20); do kill -0 "$MW" 2>/dev/null || break; sleep 1; done
+          fi
+          true
 
       - name: Upload encrypted outputs
         if: always()
@@ -798,6 +815,10 @@ jobs:
   # PUB-801: 60 (was 150), see the tests job; the Build agent already cancels an apk job stuck 35 min in Build.
   apk:
     runs-on: ubuntu-24.04
+    # PUB-964: statuses write only for the off-runner memory status (memwatch.sh)
+    permissions:
+      contents: read
+      statuses: write
     timeout-minutes: 60
     # PUB-907: shell-level limit of the Gradle part of the Build step (see the step). The Build agent cancels an apk job
     # still in Build 35 min after the job started (BUILD_STUCK_MIN); the step starts about 3 min into the job and the
@@ -873,11 +894,17 @@ jobs:
           echo "mem: total_mb $(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)  available_mb $(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)  cpus $(nproc)"
 
       # Lines are numbers only (see memwatch.sh), headed by the job name (PUB-379); they also stream live in the Build step.
+      # PUB-964: each line also goes off the runner as a commit status of this workflow commit (context
+      # memlog/<run id>/<job>, numbers only, failures ignored), so the last numbers survive a runner that stops answering.
       - name: Start memory log
         if: env.JUNE_BUILD_MEMLOG != '0'
+        env:
+          MEMWATCH_TOKEN: ${{ github.token }}
         run: |
           if [ -f june-build-ops/.github/workflows/memwatch.sh ]; then
             cp june-build-ops/.github/workflows/memwatch.sh "$RUNNER_TEMP/memwatch.sh"
+            export MEMWATCH_STATUS_URL="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA"
+            export MEMWATCH_STATUS_CONTEXT="memlog/$GITHUB_RUN_ID/$GITHUB_JOB"
             nohup bash "$RUNNER_TEMP/memwatch.sh" 30 "$GITHUB_JOB" > "$RUNNER_TEMP/mem.log" 2>/dev/null < /dev/null &
             echo "$!" > "$RUNNER_TEMP/memwatch.pid"
             echo "memlog: on, every 30 s"
@@ -1243,7 +1270,12 @@ jobs:
         if: always() && env.JUNE_BUILD_MEMLOG != '0'
         run: |
           tail -n 40 "$RUNNER_TEMP/mem.log" 2>/dev/null | grep -E '^mem ([a-z][a-z0-9]* )?[0-9:]+( [a-z0-9_]+=[0-9.]+)+$' || echo "memlog: empty"
-          [ -f "$RUNNER_TEMP/memwatch.pid" ] && kill "$(cat "$RUNNER_TEMP/memwatch.pid")" 2>/dev/null
+          # PUB-964: stop the watcher so it sends its last line as a success status (at most about 20 s)
+          if [ -f "$RUNNER_TEMP/memwatch.pid" ]; then
+            MW=$(cat "$RUNNER_TEMP/memwatch.pid")
+            kill "$MW" 2>/dev/null
+            for _ in $(seq 1 20); do kill -0 "$MW" 2>/dev/null || break; sleep 1; done
+          fi
           true
 
       # PUB-333: saved once, at the end, after "Keep partial build log" removed the keystore; only from a green run
