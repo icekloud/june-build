@@ -66,6 +66,8 @@ env:
   # repository's branch june-sdk-aar and pinned here by commit and sha256. Empty SDK_AAR_SHA256 = Maven SDK (rollback).
   SDK_AAR_COMMIT: "1c418a14c73fc976584b8d791baedcfbd9bd517f"
   SDK_AAR_SHA256: "8316c59e533835bbb3105df50e1ec48384ce6f63cc727addb459af5d7128c642"
+  # PUB-959: seconds one private git fetch may take (normally 2-3 s; PUB-951 hung for 12+ min). Then one retry after 10 s.
+  JUNE_FETCH_TIMEOUT_S: "120"
   JUNE_BUILD_ROBO_WAIT_MIN: ${{ inputs.robo_wait_min || '30' }}
   GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx${{ inputs.gradle_xmx || '6g' }} -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseG1GC -Dkotlin.daemon.jvm.options=-Xmx${{ inputs.kotlin_xmx || '3g' }} -Dorg.gradle.workers.max=4
 
@@ -160,6 +162,7 @@ jobs:
           fi
 
       - name: Fetch source
+        timeout-minutes: 15
         env:
           DEPLOY_KEY: ${{ secrets.PRIVATE_SRC_DEPLOY_KEY }}
           SRC_REPO: ${{ secrets.SRC_REPO }}
@@ -167,6 +170,12 @@ jobs:
         run: |
           set -eu
           echo "$REF" | grep -Eq '^[0-9a-f]{40}$' || { echo "ref must be a 40-hex commit SHA"; exit 1; }
+          # PUB-959: each fetch from the private repository ends after JUNE_FETCH_TIMEOUT_S; fetch2 tries a failed or timed-out fetch once more.
+          # The key is removed on every exit path (trap), the public log keeps its one fixed line.
+          case "$JUNE_FETCH_TIMEOUT_S" in ''|*[!0-9]*) echo "fetch timeout must be a number"; exit 1 ;; esac
+          fetch1() { timeout -k 5 "$JUNE_FETCH_TIMEOUT_S" git fetch -q "$@" >/dev/null 2>&1; }
+          fetch2() { fetch1 "$@" || { sleep "${JUNE_FETCH_RETRY_WAIT_S:-10}"; fetch1 "$@"; }; }
+          trap 'rm -f ~/.ssh/src_key' EXIT
           install -d -m 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/src_key; chmod 600 ~/.ssh/src_key
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
@@ -174,16 +183,17 @@ jobs:
           mkdir src; cd src
           git init -q
           # depth 2: the commit and its parents, so the change set can be computed for unit tests
-          git fetch -q --depth 2 "git@github.com:${SRC_REPO}.git" "$REF" >/dev/null 2>&1 || { echo "fetch failed"; exit 1; }
+          fetch2 --depth 2 "git@github.com:${SRC_REPO}.git" "$REF" || { echo "fetch failed"; exit 1; }
           GIT_LFS_SKIP_SMUDGE=1 git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false checkout -q FETCH_HEAD >/dev/null 2>&1 || { echo "checkout failed"; exit 1; }
           # PUB-215: june-main and enough history for the merge-base, so tests: auto sees the whole PR.
           # Not found = the unit test step falls back to HEAD^1 and says so; the build itself goes on.
           SRC="git@github.com:${SRC_REPO}.git"
           MAIN="+refs/heads/june-main:refs/remotes/origin/june-main"
-          if git fetch -q --depth 50 "$SRC" "$MAIN" >/dev/null 2>&1; then
+          # best effort (fallback below), so a time limit but no retry
+          if fetch1 --depth 50 "$SRC" "$MAIN"; then
             for d in 50 300 1000; do
               git merge-base HEAD refs/remotes/origin/june-main >/dev/null 2>&1 && break
-              git fetch -q --deepen "$d" "$SRC" "$REF" "$MAIN" >/dev/null 2>&1 || break
+              fetch1 --deepen "$d" "$SRC" "$REF" "$MAIN" || break
             done
           fi
           git merge-base HEAD refs/remotes/origin/june-main >/dev/null 2>&1 && echo "merge-base: found" || echo "merge-base: not found"
@@ -876,6 +886,7 @@ jobs:
           fi
 
       - name: Fetch source
+        timeout-minutes: 15
         env:
           DEPLOY_KEY: ${{ secrets.PRIVATE_SRC_DEPLOY_KEY }}
           SRC_REPO: ${{ secrets.SRC_REPO }}
@@ -883,6 +894,12 @@ jobs:
         run: |
           set -eu
           echo "$REF" | grep -Eq '^[0-9a-f]{40}$' || { echo "ref must be a 40-hex commit SHA"; exit 1; }
+          # PUB-959: each fetch from the private repository ends after JUNE_FETCH_TIMEOUT_S; fetch2 tries a failed or timed-out fetch once more.
+          # The key is removed on every exit path (trap), the public log keeps its one fixed line.
+          case "$JUNE_FETCH_TIMEOUT_S" in ''|*[!0-9]*) echo "fetch timeout must be a number"; exit 1 ;; esac
+          fetch1() { timeout -k 5 "$JUNE_FETCH_TIMEOUT_S" git fetch -q "$@" >/dev/null 2>&1; }
+          fetch2() { fetch1 "$@" || { sleep "${JUNE_FETCH_RETRY_WAIT_S:-10}"; fetch1 "$@"; }; }
+          trap 'rm -f ~/.ssh/src_key' EXIT
           install -d -m 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/src_key; chmod 600 ~/.ssh/src_key
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
@@ -890,16 +907,17 @@ jobs:
           mkdir src; cd src
           git init -q
           # depth 2: the commit and its parents, so the change set can be computed for unit tests
-          git fetch -q --depth 2 "git@github.com:${SRC_REPO}.git" "$REF" >/dev/null 2>&1 || { echo "fetch failed"; exit 1; }
+          fetch2 --depth 2 "git@github.com:${SRC_REPO}.git" "$REF" || { echo "fetch failed"; exit 1; }
           GIT_LFS_SKIP_SMUDGE=1 git -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false checkout -q FETCH_HEAD >/dev/null 2>&1 || { echo "checkout failed"; exit 1; }
           # PUB-215: june-main and enough history for the merge-base, so tests: auto sees the whole PR.
           # Not found = the unit test step falls back to HEAD^1 and says so; the build itself goes on.
           SRC="git@github.com:${SRC_REPO}.git"
           MAIN="+refs/heads/june-main:refs/remotes/origin/june-main"
-          if git fetch -q --depth 50 "$SRC" "$MAIN" >/dev/null 2>&1; then
+          # best effort (fallback below), so a time limit but no retry
+          if fetch1 --depth 50 "$SRC" "$MAIN"; then
             for d in 50 300 1000; do
               git merge-base HEAD refs/remotes/origin/june-main >/dev/null 2>&1 && break
-              git fetch -q --deepen "$d" "$SRC" "$REF" "$MAIN" >/dev/null 2>&1 || break
+              fetch1 --deepen "$d" "$SRC" "$REF" "$MAIN" || break
             done
           fi
           git merge-base HEAD refs/remotes/origin/june-main >/dev/null 2>&1 && echo "merge-base: found" || echo "merge-base: not found"
@@ -911,18 +929,25 @@ jobs:
       # Public log: one word. The file is checked against SDK_AAR_SHA256 before use.
       - name: Fetch patched SDK
         if: env.SDK_AAR_SHA256 != ''
+        timeout-minutes: 6
         env:
           DEPLOY_KEY: ${{ secrets.PRIVATE_SRC_DEPLOY_KEY }}
           SRC_REPO: ${{ secrets.SRC_REPO }}
         run: |
           set -eu
           echo "$SDK_AAR_COMMIT" | grep -Eq '^[0-9a-f]{40}$' || { echo "sdk commit must be 40 hex"; exit 1; }
+          # PUB-959: each fetch from the private repository ends after JUNE_FETCH_TIMEOUT_S; fetch2 tries a failed or timed-out fetch once more.
+          # The key is removed on every exit path (trap), the public log keeps its one fixed line.
+          case "$JUNE_FETCH_TIMEOUT_S" in ''|*[!0-9]*) echo "fetch timeout must be a number"; exit 1 ;; esac
+          fetch1() { timeout -k 5 "$JUNE_FETCH_TIMEOUT_S" git fetch -q "$@" >/dev/null 2>&1; }
+          fetch2() { fetch1 "$@" || { sleep "${JUNE_FETCH_RETRY_WAIT_S:-10}"; fetch1 "$@"; }; }
+          trap 'rm -f ~/.ssh/src_key' EXIT
           install -d -m 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/src_key; chmod 600 ~/.ssh/src_key
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/src_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
           D="$RUNNER_TEMP/sdkaar"; mkdir "$D"; cd "$D"; git init -q
-          if ! git fetch -q --depth 1 "git@github.com:${SRC_REPO}.git" "$SDK_AAR_COMMIT" >/dev/null 2>&1; then
+          if ! fetch2 --depth 1 "git@github.com:${SRC_REPO}.git" "$SDK_AAR_COMMIT"; then
             rm -f ~/.ssh/src_key; echo "sdk fetch failed"; exit 1
           fi
           rm -f ~/.ssh/src_key
