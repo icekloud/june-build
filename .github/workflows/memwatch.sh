@@ -7,6 +7,13 @@
 # Only numbers: no command lines, paths or environment values, so the lines may go to the public log.
 # java_rss_mb is the RSS of the largest process named "java" (0 when none).
 # MEMWATCH_PROC overrides /proc (tests use a fake tree).
+#
+# PUB-964: off-runner copy. When MEMWATCH_STATUS_URL (the commit status API URL), MEMWATCH_STATUS_CONTEXT
+# (memlog/<run id>/<job>) and MEMWATCH_TOKEN are set, every line (without "mem ") is also sent as a commit status
+# (state pending), so the last numbers survive a runner that stops answering (its job log is then lost). TERM sends
+# the last line once more with state success (normal end). The token goes to curl on stdin, never on the command
+# line; a send runs in the background with a hard limit (MEMWATCH_POST_TIMEOUT, default 10 s), a send still running
+# is not doubled, and any failure is ignored: the lines and their cadence never depend on the API.
 set -u
 
 INTERVAL="${1:-30}"
@@ -14,8 +21,38 @@ JOB="${2:-}"
 [[ "$JOB" =~ ^[a-z][a-z0-9]{0,15}$ ]] || JOB=
 PROC="${MEMWATCH_PROC:-/proc}"
 
+POST_URL="${MEMWATCH_STATUS_URL:-}"
+POST_CTX="${MEMWATCH_STATUS_CONTEXT:-}"
+POST_LIMIT="${MEMWATCH_POST_TIMEOUT:-10}"
+[[ "$POST_LIMIT" =~ ^[0-9]{1,2}$ ]] || POST_LIMIT=10
+[[ "$POST_URL" =~ ^https://[A-Za-z0-9.:-]+(/[A-Za-z0-9._-]+)*/statuses/[0-9a-f]{40}$ ]] || POST_URL=
+[[ "$POST_CTX" =~ ^memlog/[0-9]{1,20}/[a-z][a-z0-9]{0,15}$ ]] || POST_CTX=
+[ -n "${MEMWATCH_TOKEN:-}" ] || POST_URL=
+DESC_RE='^([a-z][a-z0-9]{0,15} )?[0-9]{2}:[0-9]{2}:[0-9]{2}( [a-z0-9_]+=[0-9]+(\.[0-9]+)?)+$'
+LAST=
+POST_PID=
+
+# post STATE DESCRIPTION: one commit status; numbers-only descriptions of at most 140 characters only
+post() {
+  [ -n "$POST_URL" ] && [ -n "$POST_CTX" ] || return 0
+  [[ "$2" =~ $DESC_RE ]] && [ "${#2}" -le 140 ] || return 0
+  printf 'header = "Authorization: Bearer %s"\n' "$MEMWATCH_TOKEN" |
+    timeout "$(( POST_LIMIT + 5 ))" curl -K - -sS -o /dev/null --max-time "$POST_LIMIT" -X POST \
+      -H 'Accept: application/vnd.github+json' \
+      --data "{\"state\":\"$1\",\"context\":\"$POST_CTX\",\"description\":\"$2\"}" "$POST_URL" \
+      >/dev/null 2>&1 || true
+}
+
+stop() {
+  [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+  # let a send still running finish first (it has its own limit), so the success status is the newest one
+  [ -n "$POST_PID" ] && wait "$POST_PID" 2>/dev/null
+  [ -n "$LAST" ] && post success "$LAST"
+  exit 0
+}
+
 SLEEP_PID=
-trap '[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null; exit 0' TERM INT
+trap stop TERM INT
 
 sample() {
   local avail swap_total swap_free load best rss name d
@@ -35,7 +72,13 @@ sample() {
 }
 
 while :; do
-  sample
+  line=$(sample)
+  printf '%s\n' "$line"
+  LAST=${line#mem }
+  if [ -n "$POST_URL" ] && { [ -z "$POST_PID" ] || ! kill -0 "$POST_PID" 2>/dev/null; }; then
+    post pending "$LAST" &
+    POST_PID=$!
+  fi
   # sleep in the background so TERM is handled at once instead of after the sleep
   sleep "$INTERVAL" &
   SLEEP_PID=$!
