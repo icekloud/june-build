@@ -6,6 +6,9 @@
 # word is left out.
 # Only numbers: no command lines, paths or environment values, so the lines may go to the public log.
 # java_rss_mb is the RSS of the largest process named "java" (0 when none).
+# PUB-1363: when the kernel has pressure stall information, " psi_mem_full=N.NN psi_io_full=N.NN" follow (the
+# "full avg10" of /proc/pressure/memory and /proc/pressure/io), so the last record before a runner stops tells swap
+# thrashing (high memory/io stall) from a stop without memory pressure.
 # MEMWATCH_PROC overrides /proc (tests use a fake tree).
 #
 # PUB-964: off-runner copy. When MEMWATCH_STATUS_URL (the commit status API URL), MEMWATCH_STATUS_CONTEXT
@@ -67,8 +70,19 @@ sample() {
     rss=$(awk '/^VmRSS:/ {print int($2 / 1024)}' "$d/status" 2>/dev/null)
     [ -n "$rss" ] && [ "$rss" -gt "$best" ] && best=$rss
   done
-  printf 'mem %s%s avail_mb=%d swap_used_mb=%d load1=%s java_rss_mb=%d\n' \
-    "${JOB:+$JOB }" "$(date +%H:%M:%S)" "${avail:-0}" "$(( ${swap_total:-0} - ${swap_free:-0} ))" "${load:-0.00}" "$best"
+  printf 'mem %s%s avail_mb=%d swap_used_mb=%d load1=%s java_rss_mb=%d%s\n' \
+    "${JOB:+$JOB }" "$(date +%H:%M:%S)" "${avail:-0}" "$(( ${swap_total:-0} - ${swap_free:-0} ))" "${load:-0.00}" "$best" \
+    "$(psi memory psi_mem_full)$(psi io psi_io_full)"
+}
+
+# PUB-1363: " KEY=N.NN" = the "full avg10" stall share (percent of the last 10 s in which every task waited) of
+# PROC/pressure/RESOURCE; nothing when the file or the field is missing (older kernels, the tests' fake /proc).
+psi() {
+  local v
+  v=$(awk '/^full / {for (i = 2; i <= NF; i++) if ($i ~ /^avg10=[0-9.]+$/) {sub(/^avg10=/, "", $i); printf "%.2f", $i}}' \
+    "$PROC/pressure/$1" 2>/dev/null)
+  [[ "$v" =~ ^[0-9]{1,3}\.[0-9]{2}$ ]] && printf ' %s=%s' "$2" "$v"
+  return 0
 }
 
 while :; do
