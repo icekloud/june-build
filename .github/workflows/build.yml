@@ -622,6 +622,115 @@ jobs:
             *) echo "Robolectric jar 받기 실패(error, 0회, 0분 대기)" | tee -a "$RUNNER_TEMP/robo.log"; echo "ROBO=fail" >> "$GITHUB_ENV" ;;
           esac
 
+      # PUB-1593 (run 49858309363: 1458 tests passed, then the apk job's first ./gradlew stopped on the wrapper's 10 s
+      # networkTimeout, retries=0). Every job is a new VM and the wrapper distribution is not cached (PUB-333), so the
+      # zip is downloaded here, before the first ./gradlew, into the place the wrapper looks (PathAssembler), and the
+      # wrapper only checks distributionSha256Sum and unzips. Manager 12-16: no time limit; a status line every 15 s;
+      # a broken connection resumes (curl -C -), 120 s without new bytes reconnects; a wrong sha256 downloads again,
+      # 3 wrong ones stop the step. Only the job limit (timeout-minutes of the job) still applies.
+      # gradle-wrapper.properties is not changed. Public log: file name, MB and MB/s only.
+      - name: Gradle download
+        # tests: none runs no Gradle in this job
+        if: inputs.tests != 'none'
+        working-directory: src
+        run: |
+          set +e
+          # where the wrapper looks for the zip: <zipStore>/<dist name>/<md5(url) in base 36>/<zip name> (PathAssembler)
+          VARS=$(python3 - <<'PY'
+          import hashlib, os, re, shlex
+          p = {}
+          with open("gradle/wrapper/gradle-wrapper.properties", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if line and line[0] not in "#!" and "=" in line:
+                      k, v = line.split("=", 1)
+                      p[k.strip()] = re.sub(r"\\(.)", r"\1", v.strip())
+
+
+          def b36(n):
+              s = ""
+              while n:
+                  n, r = divmod(n, 36)
+                  s = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + s
+              return s or "0"
+
+
+          url, sha = p.get("distributionUrl", ""), p.get("distributionSha256Sum", "").lower()
+          ok = (re.fullmatch(r"https?://[^@\s]+/[^/\s]+\.zip", url) and re.fullmatch(r"[0-9a-f]{64}", sha)
+                and p.get("zipStoreBase", "GRADLE_USER_HOME") == "GRADLE_USER_HOME")
+          if ok:
+              name = url.rsplit("/", 1)[1]
+              home = os.environ.get("GRADLE_USER_HOME") or os.path.expanduser("~/.gradle")
+              h = b36(int.from_bytes(hashlib.md5(url.encode("ascii")).digest(), "big"))
+              zipdir = os.path.join(home, p.get("zipStorePath", "wrapper/dists"), name[:name.rindex(".")], h)
+              print(f"URL={shlex.quote(url)} SHA={sha} NAME={shlex.quote(name)} ZIP={shlex.quote(os.path.join(zipdir, name))}")
+          PY
+          )
+          [ -n "$VARS" ] || { echo "gradle download: wrapper settings not usable"; exit 1; }
+          eval "$VARS"
+          POLL="${JUNE_DL_POLL_S:-5}"; TICK="${JUNE_DL_TICK_S:-15}"; STALL="${JUNE_DL_STALL_S:-120}"; WAIT="${JUNE_DL_WAIT_S:-10}"
+          PART="$ZIP.june-part"
+          mkdir -p "${ZIP%/*}" || { echo "gradle download: no place for the zip"; exit 1; }
+          size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+          mb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1048576 }'; }
+          total() { curl -sSIL --connect-timeout 30 --max-time 30 "$URL" 2>/dev/null | tr -d '\r' |
+            awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }'; }
+          if [ -f "$ZIP.ok" ] || { [ -f "$ZIP" ] && [ "$(sha256sum "$ZIP" | cut -d' ' -f1)" = "$SHA" ]; }; then
+            echo "gradle download: $NAME already here"
+          else
+            rm -f "$ZIP"
+            bad=0; TOTAL=0
+            echo "gradle download: $NAME, no time limit, status every ${TICK}s, reconnect after ${STALL}s without bytes"
+            while :; do
+              [ "$TOTAL" -gt 0 ] || TOTAL=$(total)
+              start=$(size "$PART")
+              # no --max-time: the download may take as long as it needs; the stall check below reconnects instead
+              curl -fsSL --connect-timeout 30 -C - -o "$PART" "$URL" </dev/null >/dev/null 2>&1 &
+              pid=$!
+              last=$start; mark=$start; still=0; t=0
+              while kill -0 "$pid" 2>/dev/null; do
+                sleep "$POLL"; t=$((t + POLL))
+                cur=$(size "$PART")
+                if [ "$cur" -gt "$last" ]; then still=0; last=$cur; else still=$((still + POLL)); fi
+                if [ $((t % TICK)) -lt "$POLL" ]; then
+                  of="?"; [ "$TOTAL" -gt 0 ] && of=$(mb "$TOTAL")
+                  echo "gradle download: $(mb "$cur") / $of MB, $(mb $(((cur - mark) / TICK))) MB/s"
+                  mark=$cur
+                fi
+                if [ "$still" -ge "$STALL" ] && kill -0 "$pid" 2>/dev/null; then
+                  echo "gradle download: stalled ${still}s at $(mb "$cur") MB, reconnecting"
+                  kill "$pid" 2>/dev/null
+                  break
+                fi
+              done
+              wait "$pid"; rc=$?
+              cur=$(size "$PART")
+              if [ "$rc" -ne 0 ] && { [ "$TOTAL" -eq 0 ] || [ "$cur" -lt "$TOTAL" ]; }; then
+                # 33 = the server ignored the range request; 22 with no new bytes = HTTP error such as 416 on a full or
+                # wrong part: start the file again
+                { [ "$rc" -eq 33 ] || { [ "$rc" -eq 22 ] && [ "$cur" -eq "$start" ]; }; } && rm -f "$PART"
+                [ "$still" -ge "$STALL" ] || echo "gradle download: connection ended at $(mb "$cur") MB (curl $rc), resuming in ${WAIT}s"
+                sleep "$WAIT"
+                continue
+              fi
+              if [ "$(sha256sum "$PART" | cut -d' ' -f1)" = "$SHA" ]; then
+                mv -f "$PART" "$ZIP"
+                echo "gradle download: complete, $(mb "$(size "$ZIP")") MB, sha256 ok"
+                break
+              fi
+              rm -f "$PART"; bad=$((bad + 1)); TOTAL=0
+              if [ "$bad" -ge 3 ]; then echo "gradle download: sha256 differs ${bad} times, stopping"; exit 1; fi
+              echo "gradle download: sha256 differs (${bad} of 3), downloading again in ${WAIT}s"
+              sleep "$WAIT"
+            done
+          fi
+          # the zip is where the wrapper looks: it checks the sha256 and unzips, it does not download
+          ./gradlew --version --console=plain </dev/null >"$RUNNER_TEMP/gradle-version.log" 2>&1
+          rc=$?
+          grep -q "^Downloading " "$RUNNER_TEMP/gradle-version.log" && echo "gradle wrapper: downloaded again (zip path differs)"
+          [ "$rc" -eq 0 ] || { echo "gradle wrapper: --version failed (exit $rc)"; exit 1; }
+          echo "gradle wrapper: ready"
+
       - name: Unit tests (output kept only in the encrypted log)
         working-directory: src
         env:
@@ -1000,6 +1109,113 @@ jobs:
           key: ${{ runner.os }}-gradle-modules-${{ hashFiles('src/gradle/libs.versions.toml', 'src/gradle/wrapper/gradle-wrapper.properties', 'src/**/*.gradle.kts') }}-t1
           restore-keys: |
             ${{ runner.os }}-gradle-modules-
+
+      # PUB-1593 (run 49858309363: 1458 tests passed, then the apk job's first ./gradlew stopped on the wrapper's 10 s
+      # networkTimeout, retries=0). Every job is a new VM and the wrapper distribution is not cached (PUB-333), so the
+      # zip is downloaded here, before the first ./gradlew, into the place the wrapper looks (PathAssembler), and the
+      # wrapper only checks distributionSha256Sum and unzips. Manager 12-16: no time limit; a status line every 15 s;
+      # a broken connection resumes (curl -C -), 120 s without new bytes reconnects; a wrong sha256 downloads again,
+      # 3 wrong ones stop the step. Only the job limit (timeout-minutes of the job) still applies.
+      # gradle-wrapper.properties is not changed. Public log: file name, MB and MB/s only.
+      - name: Gradle download
+        working-directory: src
+        run: |
+          set +e
+          # where the wrapper looks for the zip: <zipStore>/<dist name>/<md5(url) in base 36>/<zip name> (PathAssembler)
+          VARS=$(python3 - <<'PY'
+          import hashlib, os, re, shlex
+          p = {}
+          with open("gradle/wrapper/gradle-wrapper.properties", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if line and line[0] not in "#!" and "=" in line:
+                      k, v = line.split("=", 1)
+                      p[k.strip()] = re.sub(r"\\(.)", r"\1", v.strip())
+
+
+          def b36(n):
+              s = ""
+              while n:
+                  n, r = divmod(n, 36)
+                  s = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + s
+              return s or "0"
+
+
+          url, sha = p.get("distributionUrl", ""), p.get("distributionSha256Sum", "").lower()
+          ok = (re.fullmatch(r"https?://[^@\s]+/[^/\s]+\.zip", url) and re.fullmatch(r"[0-9a-f]{64}", sha)
+                and p.get("zipStoreBase", "GRADLE_USER_HOME") == "GRADLE_USER_HOME")
+          if ok:
+              name = url.rsplit("/", 1)[1]
+              home = os.environ.get("GRADLE_USER_HOME") or os.path.expanduser("~/.gradle")
+              h = b36(int.from_bytes(hashlib.md5(url.encode("ascii")).digest(), "big"))
+              zipdir = os.path.join(home, p.get("zipStorePath", "wrapper/dists"), name[:name.rindex(".")], h)
+              print(f"URL={shlex.quote(url)} SHA={sha} NAME={shlex.quote(name)} ZIP={shlex.quote(os.path.join(zipdir, name))}")
+          PY
+          )
+          [ -n "$VARS" ] || { echo "gradle download: wrapper settings not usable"; exit 1; }
+          eval "$VARS"
+          POLL="${JUNE_DL_POLL_S:-5}"; TICK="${JUNE_DL_TICK_S:-15}"; STALL="${JUNE_DL_STALL_S:-120}"; WAIT="${JUNE_DL_WAIT_S:-10}"
+          PART="$ZIP.june-part"
+          mkdir -p "${ZIP%/*}" || { echo "gradle download: no place for the zip"; exit 1; }
+          size() { stat -c %s "$1" 2>/dev/null || echo 0; }
+          mb() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1048576 }'; }
+          total() { curl -sSIL --connect-timeout 30 --max-time 30 "$URL" 2>/dev/null | tr -d '\r' |
+            awk 'tolower($1) == "content-length:" { n = $2 } END { print n + 0 }'; }
+          if [ -f "$ZIP.ok" ] || { [ -f "$ZIP" ] && [ "$(sha256sum "$ZIP" | cut -d' ' -f1)" = "$SHA" ]; }; then
+            echo "gradle download: $NAME already here"
+          else
+            rm -f "$ZIP"
+            bad=0; TOTAL=0
+            echo "gradle download: $NAME, no time limit, status every ${TICK}s, reconnect after ${STALL}s without bytes"
+            while :; do
+              [ "$TOTAL" -gt 0 ] || TOTAL=$(total)
+              start=$(size "$PART")
+              # no --max-time: the download may take as long as it needs; the stall check below reconnects instead
+              curl -fsSL --connect-timeout 30 -C - -o "$PART" "$URL" </dev/null >/dev/null 2>&1 &
+              pid=$!
+              last=$start; mark=$start; still=0; t=0
+              while kill -0 "$pid" 2>/dev/null; do
+                sleep "$POLL"; t=$((t + POLL))
+                cur=$(size "$PART")
+                if [ "$cur" -gt "$last" ]; then still=0; last=$cur; else still=$((still + POLL)); fi
+                if [ $((t % TICK)) -lt "$POLL" ]; then
+                  of="?"; [ "$TOTAL" -gt 0 ] && of=$(mb "$TOTAL")
+                  echo "gradle download: $(mb "$cur") / $of MB, $(mb $(((cur - mark) / TICK))) MB/s"
+                  mark=$cur
+                fi
+                if [ "$still" -ge "$STALL" ] && kill -0 "$pid" 2>/dev/null; then
+                  echo "gradle download: stalled ${still}s at $(mb "$cur") MB, reconnecting"
+                  kill "$pid" 2>/dev/null
+                  break
+                fi
+              done
+              wait "$pid"; rc=$?
+              cur=$(size "$PART")
+              if [ "$rc" -ne 0 ] && { [ "$TOTAL" -eq 0 ] || [ "$cur" -lt "$TOTAL" ]; }; then
+                # 33 = the server ignored the range request; 22 with no new bytes = HTTP error such as 416 on a full or
+                # wrong part: start the file again
+                { [ "$rc" -eq 33 ] || { [ "$rc" -eq 22 ] && [ "$cur" -eq "$start" ]; }; } && rm -f "$PART"
+                [ "$still" -ge "$STALL" ] || echo "gradle download: connection ended at $(mb "$cur") MB (curl $rc), resuming in ${WAIT}s"
+                sleep "$WAIT"
+                continue
+              fi
+              if [ "$(sha256sum "$PART" | cut -d' ' -f1)" = "$SHA" ]; then
+                mv -f "$PART" "$ZIP"
+                echo "gradle download: complete, $(mb "$(size "$ZIP")") MB, sha256 ok"
+                break
+              fi
+              rm -f "$PART"; bad=$((bad + 1)); TOTAL=0
+              if [ "$bad" -ge 3 ]; then echo "gradle download: sha256 differs ${bad} times, stopping"; exit 1; fi
+              echo "gradle download: sha256 differs (${bad} of 3), downloading again in ${WAIT}s"
+              sleep "$WAIT"
+            done
+          fi
+          # the zip is where the wrapper looks: it checks the sha256 and unzips, it does not download
+          ./gradlew --version --console=plain </dev/null >"$RUNNER_TEMP/gradle-version.log" 2>&1
+          rc=$?
+          grep -q "^Downloading " "$RUNNER_TEMP/gradle-version.log" && echo "gradle wrapper: downloaded again (zip path differs)"
+          [ "$rc" -eq 0 ] || { echo "gradle wrapper: --version failed (exit $rc)"; exit 1; }
+          echo "gradle wrapper: ready"
 
       # PUB-69: a normal build takes 11-25 min; a stuck one (PUB-68, 51+ min) stops here instead of using the job's 150 min.
       - name: Build (output kept only in the encrypted log)
